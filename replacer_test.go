@@ -223,7 +223,7 @@ func TestReplacerSet(t *testing.T) {
 		rep.Set(tc.variable, tc.value)
 
 		// test if key is added
-		if val, ok := rep.static[tc.variable]; ok {
+		if val, ok := rep.state.static[tc.variable]; ok {
 			if val != tc.value {
 				t.Errorf("Expected value '%s' for key '%s' got '%s'", tc.value, tc.variable, val)
 			}
@@ -233,16 +233,16 @@ func TestReplacerSet(t *testing.T) {
 	}
 
 	// test if all keys are still there (by length)
-	length := len(rep.static)
-	if len(rep.static) != 8 {
+	length := len(rep.state.static)
+	if len(rep.state.static) != 8 {
 		t.Errorf("Expected length '%v' got '%v'", 7, length)
 	}
 }
 
 func TestReplacerReplaceKnown(t *testing.T) {
-	rep := Replacer{
-		mapMutex: &sync.RWMutex{},
-		providers: []replacementProvider{
+	state := &replacerState{
+		mu: new(sync.RWMutex),
+		initialProviders: []replacementProvider{
 			// split our possible vars to two functions (to test if both functions are called)
 			ReplacerFunc(func(key string) (val any, ok bool) {
 				switch key {
@@ -272,6 +272,8 @@ func TestReplacerReplaceKnown(t *testing.T) {
 			}),
 		},
 	}
+	state.providers.Store(&state.initialProviders)
+	rep := Replacer{state: state}
 
 	for _, tc := range []struct {
 		testInput string
@@ -314,16 +316,18 @@ func TestReplacerReplaceKnown(t *testing.T) {
 
 func TestReplacerDelete(t *testing.T) {
 	rep := Replacer{
-		mapMutex: &sync.RWMutex{},
-		static: map[string]any{
-			"key1": "val1",
-			"key2": "val2",
-			"key3": "val3",
-			"key4": "val4",
+		state: &replacerState{
+			mu: new(sync.RWMutex),
+			static: map[string]any{
+				"key1": "val1",
+				"key2": "val2",
+				"key3": "val3",
+				"key4": "val4",
+			},
 		},
 	}
 
-	startLen := len(rep.static)
+	startLen := len(rep.state.static)
 
 	toDel := []string{
 		"key2", "key4",
@@ -333,15 +337,15 @@ func TestReplacerDelete(t *testing.T) {
 		rep.Delete(key)
 
 		// test if key is removed from static map
-		if _, ok := rep.static[key]; ok {
+		if _, ok := rep.state.static[key]; ok {
 			t.Errorf("Expected '%s' to be removed. It is still in static map.", key)
 		}
 	}
 
 	// check if static slice is smaller
 	expected := startLen - len(toDel)
-	actual := len(rep.static)
-	if len(rep.static) != expected {
+	actual := len(rep.state.static)
+	if len(rep.state.static) != expected {
 		t.Errorf("Expected length '%v' got length '%v'", expected, actual)
 	}
 }
@@ -360,24 +364,26 @@ func TestReplacerMap(t *testing.T) {
 		rep.Map(tc)
 
 		// test if function (which listens on specific key) is added by checking length
-		if len(rep.providers) == i+1 {
+		providers := rep.state.loadProviders()
+		if len(providers) == i+1 {
 			// check if the last function is the one we just added
 			pTc := fmt.Sprintf("%p", tc)
-			pRep := fmt.Sprintf("%p", rep.providers[i])
+			pRep := fmt.Sprintf("%p", providers[i])
 			if pRep != pTc {
 				t.Errorf("Expected func pointer '%s' got '%s'", pTc, pRep)
 			}
 		} else {
-			t.Errorf("Expected providers length '%v' got length '%v'", i+1, len(rep.providers))
+			t.Errorf("Expected providers length '%v' got length '%v'", i+1, len(providers))
 		}
 	}
 }
 
 func TestReplacerNew(t *testing.T) {
 	repl := NewReplacer()
+	providers := repl.state.loadProviders()
 
-	if len(repl.providers) != 3 {
-		t.Errorf("Expected providers length '%v' got length '%v'", 3, len(repl.providers))
+	if len(providers) != 3 {
+		t.Errorf("Expected providers length '%v' got length '%v'", 3, len(providers))
 	}
 
 	// test if default global replacements are added as the first provider
@@ -415,7 +421,7 @@ func TestReplacerNew(t *testing.T) {
 			value:    "envtest",
 		},
 	} {
-		if val, ok := repl.providers[0].replace(tc.variable); ok {
+		if val, ok := providers[0].replace(tc.variable); ok {
 			if val != tc.value {
 				t.Errorf("Expected value '%s' for key '%s' got '%s'", tc.value, tc.variable, val)
 			}
@@ -442,7 +448,7 @@ func TestReplacerNew(t *testing.T) {
 			value:    "foo" + getEOL(),
 		},
 	} {
-		if val, ok := repl.providers[1].replace(tc.variable); ok {
+		if val, ok := providers[1].replace(tc.variable); ok {
 			if val != tc.value {
 				t.Errorf("Expected value '%s' for key '%s' got '%s'", tc.value, tc.variable, val)
 			}
@@ -503,6 +509,121 @@ func TestReplacerWithoutFileSharesVariables(t *testing.T) {
 			t.Errorf("%s: got %v, want %v", key, got, want)
 		}
 	}
+}
+
+type testLazyProvider struct {
+	mu  sync.RWMutex
+	val string
+}
+
+func (p *testLazyProvider) Replace(key string) (any, bool) {
+	if key != "lazy.val" {
+		return nil, false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.val, true
+}
+
+type testOtherLazyProvider struct{ val string }
+
+func (p *testOtherLazyProvider) Replace(key string) (any, bool) {
+	if key != "other.val" {
+		return nil, false
+	}
+	return p.val, true
+}
+
+func TestReplacerGetOrAddProvider(t *testing.T) {
+	rep := NewReplacer()
+	noFileBefore := rep.WithoutFile()
+
+	var calls int
+	newP := func() *testLazyProvider {
+		calls++
+		return &testLazyProvider{}
+	}
+
+	p1 := GetOrAddProvider(rep, newP)
+	p1.val = "first"
+	if p2 := GetOrAddProvider(rep, newP); p2 != p1 || calls != 1 {
+		t.Fatalf("second GetOrAddProvider: same=%t calls=%d, want true / 1", p2 == p1, calls)
+	}
+	p1.val = "second"
+
+	// Static map must stay empty when only providers are used.
+	if len(rep.state.static) != 0 {
+		t.Fatalf("static map len = %d, want 0", len(rep.state.static))
+	}
+
+	// Both pre-captured and post-captured WithoutFile views share providers and block {file.*}.
+	if GetOrAddProvider(noFileBefore, newP) != p1 || calls != 1 {
+		t.Fatalf("pre-captured WithoutFile did not reuse provider (calls=%d)", calls)
+	}
+	for _, r := range []*Replacer{rep, noFileBefore, rep.WithoutFile()} {
+		if got, ok := r.Get("lazy.val"); !ok || got != "second" {
+			t.Fatalf("Get(lazy.val) = (%v, %t), want (second, true)", got, ok)
+		}
+	}
+	if _, ok := noFileBefore.Get("file.caddytest/integration/testdata/foo.txt"); ok {
+		t.Fatal("WithoutFile must not resolve {file.*}")
+	}
+
+	// Distinct provider types coexist independently.
+	other := GetOrAddProvider(rep, func() *testOtherLazyProvider { return &testOtherLazyProvider{val: "other"} })
+	if got, ok := rep.Get("other.val"); !ok || got != "other" {
+		t.Fatalf("Get(other.val) = (%v, %t), want (other, true)", got, ok)
+	}
+	if GetOrAddProvider(rep, func() *testOtherLazyProvider { t.Fatal("unexpected call"); return nil }) != other {
+		t.Fatal("second type did not reuse provider")
+	}
+
+	// Re-entrant newProvider calling Get/Set must not deadlock.
+	reentrant := NewReplacer()
+	reentrant.Set("seed", "from-seed")
+	GetOrAddProvider(reentrant, func() *testLazyProvider {
+		v, _ := reentrant.GetString("seed")
+		reentrant.Set("seen", v)
+		return &testLazyProvider{val: v}
+	})
+	if got, ok := reentrant.Get("lazy.val"); !ok || got != "from-seed" {
+		t.Fatalf("re-entrant Get(lazy.val) = (%v, %t), want (from-seed, true)", got, ok)
+	}
+
+	// Static Set takes precedence over providers, matching Map.
+	rep.Set("lazy.val", "static")
+	if got, ok := rep.Get("lazy.val"); !ok || got != "static" {
+		t.Fatalf("after Set, Get(lazy.val) = (%v, %t), want (static, true)", got, ok)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() { _ = GetOrAddProvider(rep, newP) }); allocs != 0 {
+		t.Errorf("GetOrAddProvider hit allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _, _ = rep.WithoutFile().Get("unknown") }); allocs != 0 {
+		t.Errorf("WithoutFile().Get miss allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = NewReplacer() }); allocs > 5 {
+		t.Errorf("NewReplacer() allocs = %v, want <= 5", allocs)
+	}
+
+	// Concurrent Map, GetOrAddProvider, Get, and WithoutFile must be race-free.
+	conc := NewReplacer()
+	concNoFile := conc.WithoutFile()
+	noopMap := ReplacerFunc(func(string) (any, bool) { return nil, false })
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			conc.Map(noopMap)
+			p := GetOrAddProvider(conc, func() *testLazyProvider { return &testLazyProvider{} })
+			p.mu.Lock()
+			p.val = "ok"
+			p.mu.Unlock()
+			_, _ = conc.Get("lazy.val")
+			_, _ = concNoFile.Get("lazy.val")
+			_, _ = conc.WithoutFile().Get("lazy.val")
+		})
+	}
+	wg.Wait()
 }
 
 func TestReplacerTimeNowRFC3339(t *testing.T) {
@@ -697,9 +818,11 @@ func BenchmarkReplacer(b *testing.B) {
 }
 
 func testReplacer() Replacer {
-	return Replacer{
-		providers: make([]replacementProvider, 0),
-		static:    make(map[string]any),
-		mapMutex:  &sync.RWMutex{},
+	state := &replacerState{
+		mu:               new(sync.RWMutex),
+		static:           make(map[string]any),
+		initialProviders: make([]replacementProvider, 0),
 	}
+	state.providers.Store(&state.initialProviders)
+	return Replacer{state: state}
 }

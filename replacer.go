@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -35,74 +36,134 @@ import (
 
 // NewReplacer returns a new Replacer.
 func NewReplacer() *Replacer {
-	rep := &Replacer{
-		static:   make(map[string]any),
-		mapMutex: &sync.RWMutex{},
+	state := &replacerState{
+		mu:     new(sync.RWMutex),
+		static: make(map[string]any),
 	}
-	rep.providers = []replacementProvider{
+	state.root.state = state
+	state.initialProviders = []replacementProvider{
 		globalDefaultReplacementProvider{},
 		fileReplacementProvider{},
-		ReplacerFunc(rep.fromStatic),
+		ReplacerFunc(state.fromStatic),
 	}
-	return rep
+	state.providers.Store(&state.initialProviders)
+	return &state.root
 }
 
 // NewEmptyReplacer returns a new Replacer,
 // without the global default replacements.
 func NewEmptyReplacer() *Replacer {
-	rep := &Replacer{
-		static:   make(map[string]any),
-		mapMutex: &sync.RWMutex{},
+	state := &replacerState{
+		mu:     new(sync.RWMutex),
+		static: make(map[string]any),
 	}
-	rep.providers = []replacementProvider{
-		ReplacerFunc(rep.fromStatic),
+	state.root.state = state
+	state.initialProviders = []replacementProvider{
+		ReplacerFunc(state.fromStatic),
 	}
-	return rep
+	state.providers.Store(&state.initialProviders)
+	return &state.root
 }
 
 // Replacer can replace values in strings.
 // A default/empty Replacer is not valid;
 // use NewReplacer to make one.
 type Replacer struct {
-	providers []replacementProvider
-	static    map[string]any
-	mapMutex  *sync.RWMutex
+	state    *replacerState
+	skipFile bool
 }
 
-// WithoutFile returns a copy of the current Replacer
+type replacerState struct {
+	// mu is allocated separately so RLock/RUnlock atomic traffic in fromStatic
+	// stays off the cache line holding providers and static.
+	mu     *sync.RWMutex
+	static map[string]any
+	// providers holds an append-only slice of replacementProvider.
+	// Readers load the slice header lock-free; writers hold mu and must only
+	// append (never mutating or truncating indices < len(old)) before publishing
+	// a new slice header via Store so concurrent readers never race with writes
+	// to indices >= len(old).
+	providers        atomic.Pointer[[]replacementProvider]
+	initialProviders []replacementProvider
+	root             Replacer
+}
+
+func (s *replacerState) loadProviders() []replacementProvider {
+	if p := s.providers.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// WithoutFile returns a view of the current Replacer
 // without support for the {file.*} placeholder, which
-// may be unsafe in some contexts.
+// may be unsafe in some contexts. It shares static
+// variables and providers with r.
 //
 // EXPERIMENTAL: Subject to change or removal.
 func (r *Replacer) WithoutFile() *Replacer {
-	// the copy shares the static map, so it must share its mutex too
-	rep := &Replacer{static: r.static, mapMutex: r.mapMutex}
-	for _, v := range r.providers {
-		if _, ok := v.(fileReplacementProvider); ok {
-			continue
-		}
-		rep.providers = append(rep.providers, v)
-	}
-	return rep
+	return &Replacer{state: r.state, skipFile: true}
 }
 
 // Map adds mapFunc to the list of value providers.
 // mapFunc will be executed only at replace-time.
 func (r *Replacer) Map(mapFunc ReplacerFunc) {
-	r.providers = append(r.providers, mapFunc)
+	r.state.mu.Lock()
+	next := append(r.state.loadProviders(), mapFunc)
+	r.state.providers.Store(&next)
+	r.state.mu.Unlock()
+}
+
+// GetOrAddProvider returns the registered ReplacementProvider of exact type T on r.
+// If none is registered yet, it calls newProvider outside any lock to create one,
+// appends it to r's providers, and returns it. Because newProvider runs unlocked,
+// concurrent first callers for the same type T may each invoke newProvider; only the
+// first registered instance is kept and returned to all callers, and losing instances
+// are discarded.
+//
+// Type matching is exact: an interface type T does not match a concrete provider
+// registered earlier (or vice versa).
+//
+// EXPERIMENTAL: Subject to change or removal.
+func GetOrAddProvider[T ReplacementProvider](r *Replacer, newProvider func() T) T {
+	for _, p := range r.state.loadProviders() {
+		if wp, ok := p.(wrappedReplacementProvider[T]); ok {
+			return wp.provider
+		}
+	}
+
+	created := newProvider()
+
+	r.state.mu.Lock()
+	providers := r.state.loadProviders()
+	for _, p := range providers {
+		if wp, ok := p.(wrappedReplacementProvider[T]); ok {
+			r.state.mu.Unlock()
+			return wp.provider
+		}
+	}
+	next := append(providers, wrappedReplacementProvider[T]{provider: created})
+	r.state.providers.Store(&next)
+	r.state.mu.Unlock()
+	return created
 }
 
 // Set sets a custom variable to a static value.
 func (r *Replacer) Set(variable string, value any) {
-	r.mapMutex.Lock()
-	r.static[variable] = value
-	r.mapMutex.Unlock()
+	r.state.mu.Lock()
+	r.state.static[variable] = value
+	r.state.mu.Unlock()
 }
 
 // Get gets a value from the replacer. It returns
 // the value and whether the variable was known.
 func (r *Replacer) Get(variable string) (any, bool) {
-	for _, mapFunc := range r.providers {
+	for _, mapFunc := range r.state.loadProviders() {
+		if r.skipFile {
+			if _, ok := mapFunc.(fileReplacementProvider); ok {
+				continue
+			}
+		}
 		if val, ok := mapFunc.replace(variable); ok {
 			return val, true
 		}
@@ -120,28 +181,28 @@ func (r *Replacer) GetString(variable string) (string, bool) {
 // Delete removes a variable with a static value
 // that was created using Set.
 func (r *Replacer) Delete(variable string) {
-	r.mapMutex.Lock()
-	delete(r.static, variable)
-	r.mapMutex.Unlock()
+	r.state.mu.Lock()
+	delete(r.state.static, variable)
+	r.state.mu.Unlock()
 }
 
 // DeleteByPrefix removes all static variables with
 // keys starting with the given prefix
 func (r *Replacer) DeleteByPrefix(prefix string) {
-	r.mapMutex.Lock()
-	for key := range r.static {
+	r.state.mu.Lock()
+	for key := range r.state.static {
 		if strings.HasPrefix(key, prefix) {
-			delete(r.static, key)
+			delete(r.state.static, key)
 		}
 	}
-	r.mapMutex.Unlock()
+	r.state.mu.Unlock()
 }
 
-// fromStatic provides values from r.static.
-func (r *Replacer) fromStatic(key string) (any, bool) {
-	r.mapMutex.RLock()
-	defer r.mapMutex.RUnlock()
-	val, ok := r.static[key]
+// fromStatic provides values from s.static.
+func (s *replacerState) fromStatic(key string) (any, bool) {
+	s.mu.RLock()
+	val, ok := s.static[key]
+	s.mu.RUnlock()
 	return val, ok
 }
 
@@ -357,6 +418,21 @@ func (f ReplacerFunc) replace(key string) (any, bool) {
 	return f(key)
 }
 
+// ReplacementProvider lazily supplies replacement values for a Replacer.
+//
+// EXPERIMENTAL: Subject to change or removal.
+type ReplacementProvider interface {
+	Replace(key string) (any, bool)
+}
+
+type wrappedReplacementProvider[T ReplacementProvider] struct {
+	provider T
+}
+
+func (p wrappedReplacementProvider[T]) replace(key string) (any, bool) {
+	return p.provider.Replace(key)
+}
+
 // replacementProvider is a type that can provide replacements
 // for placeholders. Allows for type assertion to determine
 // which type of provider it is.
@@ -390,7 +466,10 @@ func (f fileReplacementProvider) replace(key string) (any, bool) {
 }
 
 func (r *Replacer) hasFileProvider() bool {
-	for _, p := range r.providers {
+	if r.skipFile {
+		return false
+	}
+	for _, p := range r.state.loadProviders() {
 		if _, ok := p.(fileReplacementProvider); ok {
 			return true
 		}
