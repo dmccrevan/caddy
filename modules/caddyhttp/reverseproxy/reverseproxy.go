@@ -1357,8 +1357,12 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 
 	h.recordUpstreamRoundTrip(di, repl, res.StatusCode, duration)
 
+	// detach res.Header into a read-only view so no downstream code
+	// holding res can mutate the upstream response headers in place
+	resHeader := detachResponseHeader(res)
+
 	// if enabled, buffer the response body
-	if h.ResponseBuffers != 0 && !caddyhttp.IsIncremental(res.Header) {
+	if h.ResponseBuffers != 0 && !resHeader.isIncremental() {
 		res.Body, _ = h.bufferedBody(res.Body, h.ResponseBuffers)
 	}
 
@@ -1367,7 +1371,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 	// placeholders from a previous attempt first so they don't
 	// leak into the next retry evaluation
 	repl.DeleteByPrefix("http.reverse_proxy.header.")
-	for field, value := range res.Header {
+	for field, value := range resHeader.h {
 		repl.Set("http.reverse_proxy.header."+field, strings.Join(value, ","))
 	}
 	repl.Set("http.reverse_proxy.status_code", res.StatusCode)
@@ -1402,7 +1406,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 
 	// see if any response handler is configured for this response from the backend
 	for i, rh := range h.HandleResponse {
-		if rh.Match != nil && !rh.Match.Match(res.StatusCode, res.Header) {
+		if rh.Match != nil && !resHeader.match(rh.Match, res.StatusCode) {
 			continue
 		}
 
@@ -1432,6 +1436,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		hrc := &handleResponseContext{
 			handler:      h,
 			response:     res,
+			header:       resHeader,
 			start:        start,
 			logger:       logger,
 			upstreamAddr: di.Upstream.String(),
@@ -1464,39 +1469,38 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 	}
 
 	// copy the response body and headers back to the upstream client
-	return h.finalizeResponse(rw, req, res, repl, start, logger, di.Upstream.String())
+	return h.finalizeResponseWithHeader(rw, req, res, resHeader, repl, start, logger, di.Upstream.String())
 }
 
-// finalizeResponse prepares and copies the response.
-func (h *Handler) finalizeResponse(
+// finalizeResponseWithHeader prepares and copies the response using detached immutable headers.
+func (h *Handler) finalizeResponseWithHeader(
 	rw http.ResponseWriter,
 	req *http.Request,
 	res *http.Response,
+	resHeader immutableHeader,
 	repl *caddy.Replacer,
 	start time.Time,
 	logger *zap.Logger,
 	upstreamAddr string,
 ) error {
-	responseWasIncremental := caddyhttp.IsIncremental(res.Header)
-
-	// Strip hop-by-hop headers from the upstream response.
-	// For 101 Switching Protocols, save the Upgrade value
-	// first (handleUpgradeResponse needs it for validation)
-	// and restore it with a canonical Connection header.
-	upgradeVal := res.Header.Get("Upgrade")
-
-	stripHopByHopHeaders(res.Header)
-
-	if res.StatusCode == http.StatusSwitchingProtocols && upgradeVal != "" {
-		res.Header.Set("Upgrade", upgradeVal)
-		res.Header.Set("Connection", "Upgrade")
-	}
-
 	// deal with 101 Switching Protocols responses: (WebSocket, h2c, etc)
 	if res.StatusCode == http.StatusSwitchingProtocols {
-		h.handleUpgradeResponse(logger, rw, req, res, upstreamAddr)
+		// Clone before mutating so the original upstream headers stay unmutated.
+		// Save Upgrade first (handleUpgradeResponse needs it for validation)
+		// and restore it with a canonical Connection header.
+		upgradeVal := resHeader.get("Upgrade")
+		hdr := resHeader.strippedClone()
+		if upgradeVal != "" {
+			hdr.Set("Upgrade", upgradeVal)
+			hdr.Set("Connection", "Upgrade")
+		}
+		upgradeRes := *res
+		upgradeRes.Header = hdr
+		h.handleUpgradeResponse(logger, rw, req, &upgradeRes, upstreamAddr)
 		return nil
 	}
+
+	responseWasIncremental := resHeader.isIncremental()
 
 	// delete our Server header and use Via instead (see #6275)
 	rwHeader := rw.Header()
@@ -1507,20 +1511,29 @@ func (h *Handler) finalizeResponse(
 	}
 	rwHeader["Via"] = append(rwHeader["Via"], protoPrefix+strconv.Itoa(res.ProtoMajor)+"."+strconv.Itoa(res.ProtoMinor)+" Caddy")
 
-	// apply any response header operations
+	var hdr http.Header
 	if h.Headers != nil && h.Headers.Response != nil {
+		// Clone before mutating so the original upstream headers stay unmutated
+		// (including during ApplyTo if header_down both deletes and references them).
+		hdr = resHeader.strippedClone()
 		if h.Headers.Response.Require == nil ||
-			h.Headers.Response.Require.Match(res.StatusCode, res.Header) {
-			h.Headers.Response.ApplyTo(res.Header, repl)
+			h.Headers.Response.Require.Match(res.StatusCode, hdr) {
+			h.Headers.Response.ApplyTo(hdr, repl)
 		}
 	}
 	if responseHasContent(req, res) && h.ResponseBuffers != 0 &&
-		(responseWasIncremental || caddyhttp.IsIncremental(res.Header)) {
+		(responseWasIncremental || caddyhttp.IsIncremental(hdr)) {
+		if hdr == nil {
+			hdr = resHeader.strippedClone()
+		}
 		res.Body.Close()
-		return terminalError{h.refuseIncremental(rw, res.Header)}
+		return terminalError{h.refuseIncremental(rw, hdr)}
 	}
-
-	copyHeader(rw.Header(), res.Header)
+	if hdr != nil {
+		copyHeader(rwHeader, hdr)
+	} else {
+		resHeader.copyNonHopTo(rwHeader)
+	}
 
 	// The "Trailer" header isn't included in the Transport's response,
 	// at least for *http.Transport. Build it up from Trailer.
@@ -1538,7 +1551,7 @@ func (h *Handler) finalizeResponse(
 		logger.Debug("wrote header")
 	}
 
-	err := h.copyResponse(rw, res.Body, h.flushInterval(req, res, responseWasIncremental), logger)
+	err := h.copyResponse(rw, res.Body, resHeader.flushInterval(h, req, res, hdr, responseWasIncremental), logger)
 	errClose := res.Body.Close() // close now, instead of defer, to populate res.Trailer
 	if h.VerboseLogs || errClose != nil {
 		if c := logger.Check(zapcore.DebugLevel, "closed response body from upstream"); c != nil {
@@ -2113,6 +2126,24 @@ var hopHeaders = []string{
 	"Upgrade",
 }
 
+// isHopHeader reports whether k is one of hopHeaders. Keep in sync with hopHeaders.
+func isHopHeader(k string) bool {
+	switch k {
+	case "Alt-Svc",
+		"Connection",
+		"Proxy-Connection",
+		"Keep-Alive",
+		"Proxy-Authenticate",
+		"Proxy-Authorization",
+		"Te",
+		"Trailer",
+		"Transfer-Encoding",
+		"Upgrade":
+		return true
+	}
+	return false
+}
+
 // DialError is an error that specifically occurs
 // in a call to Dial or DialContext.
 type DialError struct{ error }
@@ -2495,6 +2526,11 @@ type handleResponseContext struct {
 	// handler is in the handle_response routes.
 	response *http.Response
 
+	// header holds the detached immutable response headers from the proxy
+	// roundtrip. Access via responseHeader() so direct test literals that
+	// only populate response.Header continue to work.
+	header immutableHeader
+
 	// start is the time just before the proxy roundtrip was
 	// performed, used for logging.
 	start time.Time
@@ -2510,6 +2546,16 @@ type handleResponseContext struct {
 
 	// upstreamAddr is the selected upstream address for this request.
 	upstreamAddr string
+}
+
+func (hrc *handleResponseContext) responseHeader() immutableHeader {
+	if hrc.header.h != nil {
+		return hrc.header
+	}
+	if hrc.response != nil {
+		return immutableHeader{h: hrc.response.Header}
+	}
+	return immutableHeader{}
 }
 
 // proxyHandleResponseContextCtxKey is the context key for the active proxy handler

@@ -80,7 +80,7 @@ func (h CopyResponseHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request
 	hrc.isFinalized = true
 
 	// write the response
-	return hrc.handler.finalizeResponse(rw, req, hrc.response, repl, hrc.start, hrc.logger, hrc.upstreamAddr)
+	return hrc.handler.finalizeResponseWithHeader(rw, req, hrc.response, hrc.responseHeader(), repl, hrc.start, hrc.logger, hrc.upstreamAddr)
 }
 
 // CopyResponseHeadersHandler is a special HTTP handler which may
@@ -153,10 +153,10 @@ func (h CopyResponseHeadersHandler) ServeHTTP(rw http.ResponseWriter, req *http.
 
 	// Hop-by-hop fields belong to the upstream connection. Strip them
 	// before include and exclude, so naming one in include does not
-	// copy it. Clone first: later handlers in this handle_response
-	// route still need the original upstream headers.
-	src := hrc.response.Header.Clone()
-	stripHopByHopHeaders(src)
+	// copy it. strippedClone returns a fresh copy so later handlers in
+	// this handle_response route and lazy placeholders still see the
+	// original upstream headers.
+	src := hrc.responseHeader().strippedClone()
 
 	// Later handlers may write a body with a different length.
 	src.Del("Content-Length")
