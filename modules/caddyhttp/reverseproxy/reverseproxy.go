@@ -735,11 +735,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		}
 	}
 
+	pv := proxyVarsFor(repl)
 	start := time.Now()
 	defer func() {
 		// total proxying duration, including time spent on LB and retries
-		repl.Set("http.reverse_proxy.duration", time.Since(start))
-		repl.Set("http.reverse_proxy.duration_ms", time.Since(start).Seconds()*1e3) // multiply seconds to preserve decimal (see #4666)
+		pv.setDuration(time.Since(start))
 	}()
 
 	// in the proxy loop, each iteration is an attempt to proxy the request,
@@ -792,7 +792,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	}
 
 	// number of retries actually performed
-	repl.Set("http.reverse_proxy.retries", retries)
+	pv.setRetries(retries)
 
 	if proxyErr != nil {
 		return statusError(proxyErr)
@@ -863,14 +863,8 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 		)
 	}
 
-	// set placeholders with information about this upstream
-	repl.Set("http.reverse_proxy.upstream.address", dialInfo.String())
-	repl.Set("http.reverse_proxy.upstream.hostport", dialInfo.Address)
-	repl.Set("http.reverse_proxy.upstream.host", dialInfo.Host)
-	repl.Set("http.reverse_proxy.upstream.port", dialInfo.Port)
-	repl.Set("http.reverse_proxy.upstream.requests", upstream.Host.NumRequests())
-	repl.Set("http.reverse_proxy.upstream.max_requests", upstream.MaxRequests)
-	repl.Set("http.reverse_proxy.upstream.fails", upstream.Host.Fails())
+	// publish placeholders with information about this upstream
+	proxyVarsFor(repl).setUpstream(dialInfo, upstream.Host.NumRequests(), upstream.MaxRequests, upstream.Host.Fails())
 
 	// mutate request headers according to this upstream;
 	// because we're in a retry loop, we have to copy headers
@@ -1366,16 +1360,10 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		res.Body, _ = h.bufferedBody(res.Body, h.ResponseBuffers)
 	}
 
-	// set response placeholders so they can be used in retry match
-	// expressions and handle_response routes; clear stale header
-	// placeholders from a previous attempt first so they don't
-	// leak into the next retry evaluation
-	repl.DeleteByPrefix("http.reverse_proxy.header.")
-	for field, value := range resHeader.h {
-		repl.Set("http.reverse_proxy.header."+field, strings.Join(value, ","))
-	}
-	repl.Set("http.reverse_proxy.status_code", res.StatusCode)
-	repl.Set("http.reverse_proxy.status_text", res.Status)
+	// publish response placeholders so they can be used in retry match
+	// expressions and handle_response routes; replacing the response
+	// snapshot also clears stale header placeholders from a previous attempt
+	proxyVarsFor(repl).setResponse(resHeader, res.StatusCode, res.Status)
 
 	// check if the response matches a retry match entry; if so,
 	// close the body and return a retryable error so the request
@@ -1590,8 +1578,7 @@ func (h *Handler) finalizeResponseWithHeader(
 	}
 
 	// total duration spent proxying, including writing response body
-	repl.Set("http.reverse_proxy.upstream.duration", time.Since(start))
-	repl.Set("http.reverse_proxy.upstream.duration_ms", time.Since(start).Seconds()*1e3)
+	proxyVarsFor(repl).setUpstreamDuration(time.Since(start))
 
 	if len(res.Trailer) == announcedTrailers {
 		copyHeader(rw.Header(), res.Trailer)
@@ -1909,8 +1896,7 @@ func copyHeader(dst, src http.Header) {
 // completed upstream attempt. Used by both the HTTP round-trip path and
 // the WebTransport hijack path.
 func (h *Handler) recordUpstreamRoundTrip(di DialInfo, repl *caddy.Replacer, status int, duration time.Duration) {
-	repl.Set("http.reverse_proxy.upstream.latency", duration)
-	repl.Set("http.reverse_proxy.upstream.latency_ms", duration.Seconds()*1e3) // multiply seconds to preserve decimal (see #4666)
+	proxyVarsFor(repl).setUpstreamLatency(duration)
 
 	if di.Upstream != nil && di.Upstream.cb != nil {
 		di.Upstream.cb.RecordMetric(status, duration)

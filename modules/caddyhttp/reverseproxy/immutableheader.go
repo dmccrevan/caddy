@@ -42,6 +42,14 @@ func (ih immutableHeader) get(key string) string {
 	return ih.h.Get(key)
 }
 
+func (ih immutableHeader) getJoined(field string) (string, bool) {
+	vals, ok := ih.h[field]
+	if !ok {
+		return "", false
+	}
+	return strings.Join(vals, ","), true
+}
+
 func (ih immutableHeader) strippedClone() http.Header {
 	hdr := ih.h.Clone()
 	if hdr == nil {

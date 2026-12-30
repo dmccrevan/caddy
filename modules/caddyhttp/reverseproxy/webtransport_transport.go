@@ -178,8 +178,7 @@ func (h *Handler) webTransportHijack(rw http.ResponseWriter, req *http.Request, 
 
 	runWebTransportPump(clientSess, upstreamSess, h.logger)
 	h.recordUpstreamRoundTrip(di, repl, upstreamResp.StatusCode, latency)
-	repl.Set("http.reverse_proxy.upstream.duration", time.Since(dialStart))
-	repl.Set("http.reverse_proxy.upstream.duration_ms", time.Since(dialStart).Seconds()*1e3)
+	proxyVarsFor(repl).setUpstreamDuration(time.Since(dialStart))
 	return nil
 }
 
