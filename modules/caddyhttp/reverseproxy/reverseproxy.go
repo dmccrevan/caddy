@@ -736,11 +736,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		}
 	}
 
+	ph := placeholdersFor(repl)
 	start := time.Now()
 	defer func() {
 		// total proxying duration, including time spent on LB and retries
-		repl.Set("http.reverse_proxy.duration", time.Since(start))
-		repl.Set("http.reverse_proxy.duration_ms", time.Since(start).Seconds()*1e3) // multiply seconds to preserve decimal (see #4666)
+		ph.setDuration(time.Since(start))
 	}()
 
 	// in the proxy loop, each iteration is an attempt to proxy the request,
@@ -793,7 +793,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	}
 
 	// number of retries actually performed
-	repl.Set("http.reverse_proxy.retries", retries)
+	ph.setRetries(retries)
 
 	if proxyErr != nil {
 		return statusError(proxyErr)
@@ -865,13 +865,7 @@ func (h *Handler) proxyLoopIteration(r *http.Request, origReq *http.Request, w h
 	}
 
 	// set placeholders with information about this upstream
-	repl.Set("http.reverse_proxy.upstream.address", dialInfo.String())
-	repl.Set("http.reverse_proxy.upstream.hostport", dialInfo.Address)
-	repl.Set("http.reverse_proxy.upstream.host", dialInfo.Host)
-	repl.Set("http.reverse_proxy.upstream.port", dialInfo.Port)
-	repl.Set("http.reverse_proxy.upstream.requests", upstream.Host.NumRequests())
-	repl.Set("http.reverse_proxy.upstream.max_requests", upstream.MaxRequests)
-	repl.Set("http.reverse_proxy.upstream.fails", upstream.Host.Fails())
+	placeholdersFor(repl).setUpstream(dialInfo, upstream.Host.NumRequests(), upstream.MaxRequests, upstream.Host.Fails())
 
 	// mutate request headers according to this upstream;
 	// because we're in a retry loop, we have to copy headers
@@ -1377,15 +1371,9 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 	}
 
 	// set response placeholders so they can be used in retry match
-	// expressions and handle_response routes; clear stale header
-	// placeholders from a previous attempt first so they don't
-	// leak into the next retry evaluation
-	repl.DeleteByPrefix("http.reverse_proxy.header.")
-	for field, value := range res.Header {
-		repl.Set("http.reverse_proxy.header."+field, strings.Join(value, ","))
-	}
-	repl.Set("http.reverse_proxy.status_code", res.StatusCode)
-	repl.Set("http.reverse_proxy.status_text", res.Status)
+	// expressions and handle_response routes; replacing the response
+	// snapshot also clears stale header placeholders from a previous attempt
+	placeholdersFor(repl).setResponse(res)
 
 	// check if the response matches a retry match entry; if so,
 	// close the body and return a retryable error so the request
@@ -1499,7 +1487,13 @@ func (h *Handler) finalizeResponse(
 	// and restore it with a canonical Connection header.
 	upgradeVal := res.Header.Get("Upgrade")
 
-	stripHopByHopHeaders(res.Header)
+	// The {http.reverse_proxy.header.*} placeholders read the headers
+	// as they were received, so copy them if they have to be modified.
+	hasHeaderOps := h.Headers != nil && h.Headers.Response != nil
+	if hasHeaderOps || hasHopByHopHeaders(res.Header) {
+		res.Header = maps.Clone(res.Header)
+		stripHopByHopHeaders(res.Header)
+	}
 
 	if res.StatusCode == http.StatusSwitchingProtocols && upgradeVal != "" {
 		res.Header.Set("Upgrade", upgradeVal)
@@ -1522,7 +1516,7 @@ func (h *Handler) finalizeResponse(
 	rwHeader["Via"] = append(rwHeader["Via"], protoPrefix+strconv.Itoa(res.ProtoMajor)+"."+strconv.Itoa(res.ProtoMinor)+" Caddy")
 
 	// apply any response header operations
-	if h.Headers != nil && h.Headers.Response != nil {
+	if hasHeaderOps {
 		if h.Headers.Response.Require == nil ||
 			h.Headers.Response.Require.Match(res.StatusCode, res.Header) {
 			h.Headers.Response.ApplyTo(res.Header, repl)
@@ -1595,8 +1589,7 @@ func (h *Handler) finalizeResponse(
 	}
 
 	// total duration spent proxying, including writing response body
-	repl.Set("http.reverse_proxy.upstream.duration", time.Since(start))
-	repl.Set("http.reverse_proxy.upstream.duration_ms", time.Since(start).Seconds()*1e3)
+	placeholdersFor(repl).setUpstreamDuration(time.Since(start))
 
 	if len(res.Trailer) == announcedTrailers {
 		copyHeader(rw.Header(), res.Trailer)
@@ -1934,8 +1927,7 @@ func copyHeader(dst, src http.Header) {
 // completed upstream attempt. Used by both the HTTP round-trip path and
 // the WebTransport hijack path.
 func (h *Handler) recordUpstreamRoundTrip(di DialInfo, repl *caddy.Replacer, status int, duration time.Duration) {
-	repl.Set("http.reverse_proxy.upstream.latency", duration)
-	repl.Set("http.reverse_proxy.upstream.latency_ms", duration.Seconds()*1e3) // multiply seconds to preserve decimal (see #4666)
+	placeholdersFor(repl).setUpstreamLatency(duration)
 
 	if di.Upstream != nil && di.Upstream.cb != nil {
 		di.Upstream.cb.RecordMetric(status, duration)
@@ -2010,6 +2002,18 @@ func removeConnectionHeaders(h http.Header) {
 			}
 		}
 	}
+}
+
+// hasHopByHopHeaders reports whether h contains any hop-by-hop headers.
+// Connection-nominated headers only exist when "Connection" itself is present,
+// and "Connection" is in hopHeaders.
+func hasHopByHopHeaders(h http.Header) bool {
+	for _, hop := range hopHeaders {
+		if _, ok := h[hop]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // stripHopByHopHeaders removes hop-by-hop headers from h, including any
