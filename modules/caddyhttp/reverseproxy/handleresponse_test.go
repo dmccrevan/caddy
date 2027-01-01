@@ -28,6 +28,7 @@ import (
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -126,5 +127,100 @@ func TestLogShowsRequestAsSent(t *testing.T) {
 		if !reflect.DeepEqual(sent, sentCopy) {
 			t.Errorf("%s: the request was changed after the round trip: %+v, want %+v", level, sent, sentCopy)
 		}
+	}
+}
+
+func TestRoundTripLogDisabledNoAllocs(t *testing.T) {
+	base := zap.New(zapcore.NewCore(
+		zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()),
+		zapcore.AddSync(io.Discard),
+		zapcore.InfoLevel,
+	))
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+
+	allocs := testing.AllocsPerRun(1000, func() {
+		rtLog := roundTripLog{
+			req:          req,
+			upstreamAddr: "10.0.0.1:8080",
+		}
+		if base.Core().Enabled(zapcore.DebugLevel) {
+			_ = rtLog.logger(base)
+		}
+		if rtLog.cached != nil {
+			t.Fatal("unexpected cached logger when level is disabled")
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("got %v allocations, want 0", allocs)
+	}
+}
+
+func TestRoundTripLogFieldsAndCaller(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		level    zapcore.Level
+		bodyErr  error
+		wantMsgs map[string]string // message -> expected caller function suffix
+	}{
+		{
+			name:     "debug_success",
+			level:    zapcore.DebugLevel,
+			wantMsgs: map[string]string{"upstream roundtrip": ".(*Handler).reverseProxy"},
+		},
+		{
+			name:     "info_incomplete_response",
+			level:    zapcore.InfoLevel,
+			bodyErr:  errors.New("backend failed"),
+			wantMsgs: map[string]string{"aborting with incomplete response": ".(*Handler).finalizeResponse"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, recorded := observer.New(tc.level)
+			h := minimalHandler(0, &Upstream{Host: new(Host), Dial: "10.0.0.1:8080"})
+			h.logger = zap.New(core, zap.AddCaller())
+			h.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body := io.NopCloser(strings.NewReader("ok"))
+				if tc.bodyErr != nil {
+					body = io.NopCloser(failingReader{tc.bodyErr})
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Proto:      "HTTP/1.1",
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					Header:     make(http.Header),
+					Body:       body,
+					Request:    req,
+				}, nil
+			})
+
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/check", nil)
+			func() {
+				defer func() { _ = recover() }()
+				_ = h.ServeHTTP(httptest.NewRecorder(), prepareTestRequest(req), nil)
+			}()
+
+			for msg, wantFuncSuffix := range tc.wantMsgs {
+				entries := recorded.FilterMessage(msg).All()
+				if len(entries) != 1 {
+					t.Fatalf("message %q: got %d entries, want 1", msg, len(entries))
+				}
+				entry := entries[0]
+				if !strings.HasSuffix(entry.Caller.Function, wantFuncSuffix) {
+					t.Errorf("message %q: caller function = %q, want suffix %q", msg, entry.Caller.Function, wantFuncSuffix)
+				}
+				ctxMap := entry.ContextMap()
+				if got := ctxMap["upstream"]; got != "10.0.0.1:8080" {
+					t.Errorf("message %q: upstream = %v, want 10.0.0.1:8080", msg, got)
+				}
+				if _, ok := ctxMap["duration"]; !ok {
+					t.Errorf("message %q: missing duration field", msg)
+				}
+				if _, ok := ctxMap["request"]; !ok {
+					t.Errorf("message %q: missing request field", msg)
+				}
+			}
+		})
 	}
 }

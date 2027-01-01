@@ -1359,35 +1359,33 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 	roundTripDone = true
 	roundTripMutex.Unlock()
 
-	// emit debug log with values we know are safe,
-	// or if there is no error, emit fuller log entry
-	// (req is only encoded once something is logged; that is safe since it's
-	// our own clone, and http.RoundTripper forbids changing it from here on)
-	logger := h.logger.WithLazy(
-		zap.String("upstream", di.Upstream.String()),
-		zap.Duration("duration", duration),
-		zap.Object("request", caddyhttp.LoggableHTTPRequest{
-			Request:              req,
-			ShouldLogCredentials: shouldLogCredentials,
-		}),
-	)
+	rtLog := roundTripLog{
+		req:                  req,
+		upstreamAddr:         di.Upstream.String(),
+		duration:             duration,
+		shouldLogCredentials: shouldLogCredentials,
+	}
 
 	const logMessage = "upstream roundtrip"
 
 	if err != nil {
-		if c := logger.Check(zapcore.DebugLevel, logMessage); c != nil {
-			c.Write(zap.Error(err))
+		if h.logger.Core().Enabled(zapcore.DebugLevel) {
+			if c := rtLog.logger(h.logger).Check(zapcore.DebugLevel, logMessage); c != nil {
+				c.Write(zap.Error(err))
+			}
 		}
 		return err
 	}
-	if c := logger.Check(zapcore.DebugLevel, logMessage); c != nil {
-		c.Write(
-			zap.Object("headers", caddyhttp.LoggableHTTPHeader{
-				Header:               res.Header,
-				ShouldLogCredentials: shouldLogCredentials,
-			}),
-			zap.Int("status", res.StatusCode),
-		)
+	if h.logger.Core().Enabled(zapcore.DebugLevel) {
+		if c := rtLog.logger(h.logger).Check(zapcore.DebugLevel, logMessage); c != nil {
+			c.Write(
+				zap.Object("headers", caddyhttp.LoggableHTTPHeader{
+					Header:               res.Header,
+					ShouldLogCredentials: shouldLogCredentials,
+				}),
+				zap.Int("status", res.StatusCode),
+			)
+		}
 	}
 
 	h.recordUpstreamRoundTrip(di, repl, res.StatusCode, duration)
@@ -1455,8 +1453,10 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 			break
 		}
 
-		if c := logger.Check(zapcore.DebugLevel, "handling response"); c != nil {
-			c.Write(zap.Int("handler", i))
+		if h.logger.Core().Enabled(zapcore.DebugLevel) {
+			if c := rtLog.logger(h.logger).Check(zapcore.DebugLevel, "handling response"); c != nil {
+				c.Write(zap.Int("handler", i))
+			}
 		}
 
 		// we make some data available via request context to child routes
@@ -1464,6 +1464,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 		// handler, and be able to copy the response.
 		// we use the original request here, so that any routes from 'next'
 		// see the original request rather than the proxy cloned request.
+		routeLog := rtLog // copy so Write's closure does not move rtLog to the heap
 		isFinalized := false
 		original := &handleresponse.Response{
 			StatusCode: res.StatusCode,
@@ -1476,7 +1477,7 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 			Write: func(w http.ResponseWriter, r *http.Request, status int) error {
 				res.StatusCode = status
 				isFinalized = true
-				return h.finalizeResponse(w, r, res, repl, start, logger, di.Upstream.String())
+				return h.finalizeResponse(w, r, res, repl, start, &routeLog)
 			},
 		}
 
@@ -1515,7 +1516,33 @@ func (h *Handler) reverseProxy(rw http.ResponseWriter, req *http.Request, origRe
 	}
 
 	// copy the response body and headers back to the upstream client
-	return h.finalizeResponse(rw, req, res, repl, start, logger, di.Upstream.String())
+	return h.finalizeResponse(rw, req, res, repl, start, &rtLog)
+}
+
+// roundTripLog holds what is logged about an upstream round trip so that
+// a child logger with these fields is only allocated when used.
+type roundTripLog struct {
+	req                  *http.Request // as sent; not changed after the round trip
+	upstreamAddr         string
+	duration             time.Duration
+	cached               *zap.Logger
+	shouldLogCredentials bool
+}
+
+func (l *roundTripLog) logger(base *zap.Logger) *zap.Logger {
+	if l.cached == nil {
+		// req is only encoded once something is logged; that is safe since it's
+		// our own clone, and http.RoundTripper forbids changing it from here on.
+		l.cached = base.WithLazy(
+			zap.String("upstream", l.upstreamAddr),
+			zap.Duration("duration", l.duration),
+			zap.Object("request", caddyhttp.LoggableHTTPRequest{
+				Request:              l.req,
+				ShouldLogCredentials: l.shouldLogCredentials,
+			}),
+		)
+	}
+	return l.cached
 }
 
 // finalizeResponse prepares and copies the response.
@@ -1525,8 +1552,7 @@ func (h *Handler) finalizeResponse(
 	res *http.Response,
 	repl *caddy.Replacer,
 	start time.Time,
-	logger *zap.Logger,
-	upstreamAddr string,
+	rtLog *roundTripLog,
 ) error {
 	responseWasIncremental := caddyhttp.IsIncremental(res.Header)
 
@@ -1545,7 +1571,7 @@ func (h *Handler) finalizeResponse(
 
 	// deal with 101 Switching Protocols responses: (WebSocket, h2c, etc)
 	if res.StatusCode == http.StatusSwitchingProtocols {
-		h.handleUpgradeResponse(logger, rw, req, res, upstreamAddr)
+		h.handleUpgradeResponse(rtLog.logger(h.logger), rw, req, res, rtLog.upstreamAddr)
 		return nil
 	}
 
@@ -1586,14 +1612,17 @@ func (h *Handler) finalizeResponse(
 	}
 
 	rw.WriteHeader(res.StatusCode)
+	// copyResponse only uses the logger when VerboseLogs is enabled
+	logger := h.logger
 	if h.VerboseLogs {
+		logger = rtLog.logger(h.logger)
 		logger.Debug("wrote header")
 	}
 
 	err := h.copyResponse(rw, res.Body, h.flushInterval(req, res, responseWasIncremental), logger)
 	errClose := res.Body.Close() // close now, instead of defer, to populate res.Trailer
-	if h.VerboseLogs || errClose != nil {
-		if c := logger.Check(zapcore.DebugLevel, "closed response body from upstream"); c != nil {
+	if (h.VerboseLogs || errClose != nil) && h.logger.Core().Enabled(zapcore.DebugLevel) {
+		if c := rtLog.logger(h.logger).Check(zapcore.DebugLevel, "closed response body from upstream"); c != nil {
 			c.Write(zap.Error(errClose))
 		}
 	}
@@ -1609,8 +1638,10 @@ func (h *Handler) finalizeResponse(
 			// see issue https://github.com/caddyserver/caddy/issues/5766
 			lvl = zapcore.DebugLevel
 		}
-		if c := logger.Check(lvl, "aborting with incomplete response"); c != nil {
-			c.Write(zap.Error(err))
+		if h.logger.Core().Enabled(lvl) {
+			if c := rtLog.logger(h.logger).Check(lvl, "aborting with incomplete response"); c != nil {
+				c.Write(zap.Error(err))
+			}
 		}
 		// flush the buffer to ensure the client sees the partial response
 		// see: https://github.com/caddyserver/caddy/issues/7845
